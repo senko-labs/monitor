@@ -30,6 +30,22 @@ $cfg = Get-Content (Join-Path $root 'config.json') -Raw | ConvertFrom-Json
 $outDir = if ([System.IO.Path]::IsPathRooted($cfg.outputDir)) { $cfg.outputDir } else { Join-Path $root $cfg.outputDir }
 
 Write-Host ''
+Write-Host '=== File being recorded ==='
+$statePath = Join-Path $outDir '.parts\current\state.json'
+if (Test-Path $statePath) {
+    $state = Get-Content $statePath -Raw | ConvertFrom-Json
+    if ($state.durationSec -gt 0) {
+        Write-Host ("Active footage so far: " + (Format-Duration $state.durationSec) +
+            " of " + (Format-Duration $cfg.segmentSeconds) + " (" + $state.partCount + " clips)")
+        Write-Host ("Started: " + $state.startedAt)
+    } else {
+        Write-Host 'Nothing recorded into the current file yet.'
+    }
+} else {
+    Write-Host 'No open recording.'
+}
+
+Write-Host ''
 Write-Host '=== Scheduled task ==='
 $task = Get-ScheduledTask -TaskName 'ScreenActivityRecorder' -ErrorAction SilentlyContinue
 if ($task) {

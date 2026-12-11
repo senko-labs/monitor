@@ -8,7 +8,8 @@ const { load } = require('./config');
 const { Logger } = require('./logger');
 const { IdleMonitor } = require('./idle-monitor');
 const { Recorder } = require('./recorder');
-const { resolveFfmpeg } = require('./ffmpeg-locator');
+const { Accumulator, formatDuration } = require('./accumulator');
+const { resolveFfmpeg, resolveFfprobe } = require('./ffmpeg-locator');
 const singleInstance = require('./single-instance');
 
 const DISK_CHECK_MS = 60 * 1000;
@@ -25,8 +26,9 @@ if (!lock.ok) {
 }
 
 const ffmpeg = resolveFfmpeg(cfg);
-if (!ffmpeg) {
-  logger.error('ffmpeg was not found. Run "npm run setup-ffmpeg", or set "ffmpegPath" in config.json.');
+const ffprobe = resolveFfprobe(cfg);
+if (!ffmpeg || !ffprobe) {
+  logger.error('ffmpeg/ffprobe were not found. Run "npm run setup-ffmpeg", or set "ffmpegPath" in config.json.');
   lock.release();
   process.exit(1);
 }
@@ -38,9 +40,13 @@ logger.info(`screen-activity-recorder starting (pid ${process.pid})`);
 logger.info(`ffmpeg:  ${ffmpeg}`);
 logger.info(`output:  ${cfg.outputDir}`);
 logger.info(
-  `policy:  ${cfg.fps}fps H.264, split every ${cfg.segmentSeconds}s, ` +
-  `stop after ${Math.round(cfg.idleTimeoutMs / 1000)}s without input`
+  `policy:  ${cfg.fps}fps H.264 - record only while active, split every ` +
+  `${formatDuration(cfg.segmentSeconds)}, pause after ${Math.round(cfg.idleTimeoutMs / 1000)}s idle, ` +
+  `finish the file after ${formatDuration(cfg.sessionTimeoutMs / 1000)} idle`
 );
+
+const accumulator = new Accumulator({ cfg, ffmpeg, ffprobe, logger });
+accumulator.init();
 
 const recorder = new Recorder({ cfg, ffmpeg, logger });
 const idleMonitor = new IdleMonitor({
@@ -52,47 +58,82 @@ const idleMonitor = new IdleMonitor({
 let diskFull = false;
 let blockedUntil = 0;
 let shuttingDown = false;
+let busy = false;          // a clip is being booked in; do not start another
+let holdCapture = false;   // the accumulation is being finalised; stay stopped
 let lastActiveAt = 0;
+let sessionFinalised = true; // no open accumulation to finish
+
+const userIsActive = () => Date.now() - lastActiveAt < cfg.idleTimeoutMs;
 
 function maybeStart() {
-  if (shuttingDown || diskFull || recorder.running) return;
-  if (Date.now() - lastActiveAt >= cfg.idleTimeoutMs) return;
+  if (shuttingDown || busy || holdCapture || diskFull || recorder.running) return;
+  if (!userIsActive()) return;
 
-  // After a crash loop, wait a little instead of respawning ffmpeg in a tight
-  // loop (typical while the workstation is locked and gdigrab cannot attach).
   if (recorder.consecutiveFailures > 0) {
     const now = Date.now();
-    if (blockedUntil === 0) {
-      blockedUntil = now + FAILURE_BACKOFF_MS;
-      return;
-    }
+    if (blockedUntil === 0) { blockedUntil = now + FAILURE_BACKOFF_MS; return; }
     if (now < blockedUntil) return;
     blockedUntil = 0;
   }
 
-  recorder.start();
+  sessionFinalised = false;
+  recorder.start(accumulator.nextPartPath(), accumulator.remainingSeconds());
+}
+
+// A finished capture clip is booked into the current file. If that filled a
+// 10-minute file, or the user is still active, capture continues immediately.
+recorder.on('ended', ({ file, reachedLimit }) => {
+  busy = true;
+  accumulator.addPart(file)
+    .catch((err) => logger.error(`could not book the clip: ${err.message}`))
+    .finally(() => {
+      busy = false;
+      if (reachedLimit || userIsActive()) maybeStart();
+    });
+});
+
+// When the user has been idle for the whole session timeout, close the file
+// they were building - however short - so idle time never lands in a video and
+// the session ends cleanly. Coming back before then continues the same file.
+async function finaliseIfSessionOver() {
+  if (holdCapture || busy || recorder.running || sessionFinalised) return;
+  if (Date.now() - lastActiveAt < cfg.sessionTimeoutMs) return;
+  if (accumulator.recordedSeconds <= 0) { sessionFinalised = true; return; }
+
+  holdCapture = true;
+  try {
+    await accumulator.finaliseNow(`${Math.round(cfg.sessionTimeoutMs / 60000)} min without input`);
+    sessionFinalised = true;
+  } catch (err) {
+    logger.error(`could not finalise the session: ${err.message}`);
+  } finally {
+    holdCapture = false;
+  }
 }
 
 idleMonitor.on('idle', (idleMs) => {
   if (shuttingDown) return;
 
-  // Work from the instant of the last input rather than the sample itself.
-  // Samples can arrive in a batch after the event loop was busy, and a stale
-  // one must never look like fresh activity.
+  // Work from the instant of the last input rather than the sample itself, so a
+  // stale sample delivered late never looks like fresh activity.
   const inputAt = Date.now() - idleMs;
   if (inputAt > lastActiveAt) lastActiveAt = inputAt;
   const idleFor = Date.now() - lastActiveAt;
 
   if (idleFor < cfg.idleTimeoutMs) {
-    maybeStart();
+    maybeStart();               // active: keep (or resume) capturing
     return;
   }
 
-  if (!recorder.running || recorder.stopping) return;
-  // Keep short bursts of typing from producing a spray of tiny files.
-  if (Date.now() - recorder.startedAt < cfg.minRecordingMs) return;
-  logger.info(`no input for ${Math.round(idleFor / 1000)}s - pausing`);
-  recorder.stop();
+  // Idle: pause capture so nothing static is recorded ...
+  if (recorder.running && !recorder.stopping &&
+      Date.now() - recorder.startedAt >= cfg.minRecordingMs) {
+    logger.info(`no input for ${Math.round(idleFor / 1000)}s - pausing capture`);
+    recorder.stop();
+    return;
+  }
+  // ... and once the idle stretch reaches the session timeout, close the file.
+  finaliseIfSessionOver();
 });
 
 idleMonitor.start();
@@ -103,7 +144,6 @@ async function checkDisk() {
     const stats = await fsp.statfs(cfg.outputDir);
     const freeMB = (stats.bavail * stats.bsize) / (1024 * 1024);
     const low = freeMB < cfg.minFreeDiskMB;
-
     if (low && !diskFull) {
       diskFull = true;
       logger.error(`only ${Math.round(freeMB)}MB free on the output drive - recording suspended`);
@@ -139,6 +179,11 @@ async function applyRetention() {
 
 const diskTimer = setInterval(checkDisk, DISK_CHECK_MS);
 const retentionTimer = setInterval(applyRetention, RETENTION_CHECK_MS);
+// The idle monitor stops emitting once input stops, so an independent timer is
+// what actually closes a file after the session timeout when the PC is left.
+const sessionTimer = setInterval(() => {
+  finaliseIfSessionOver().catch((err) => logger.error(`session finalise failed: ${err.message}`));
+}, 30 * 1000);
 checkDisk();
 applyRetention();
 
@@ -149,10 +194,15 @@ async function shutdown(reason) {
 
   clearInterval(diskTimer);
   clearInterval(retentionTimer);
+  clearInterval(sessionTimer);
   idleMonitor.stop();
-  await recorder.stop();   // lets ffmpeg finalise the MP4 it is writing
+  await recorder.stop();
+  while (busy) await new Promise((r) => setTimeout(r, 100));
   lock.release();
-  logger.info('stopped');
+  logger.info(
+    `stopped - the current file holds ${formatDuration(accumulator.recordedSeconds)} ` +
+    `of footage and continues on the next start`
+  );
   process.exit(0);
 }
 

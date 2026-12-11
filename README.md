@@ -9,31 +9,43 @@ A built-in browser viewer shows the recordings on a per-day timeline.
 
 | Requirement | How it is met |
 |---|---|
-| Capture only when keyboard/mouse activity occurs | A PowerShell helper polls the Win32 `GetLastInputInfo` API twice a second. Input → ffmpeg starts; `idleTimeoutMs` (default 15 min) with no input → ffmpeg stops. Short idle gaps keep recording. |
+| Capture only when keyboard/mouse activity occurs | A PowerShell helper polls the Win32 `GetLastInputInfo` API twice a second. Input → capture runs; `idleTimeoutMs` (default 5s) with no input → capture pauses, so idle time is not recorded. |
 | MP4, H.264 | `libx264` into the ffmpeg `segment` muxer, `-segment_format mp4`, fragmented for crash safety. |
 | 30 fps | `-framerate 30` on the gdigrab input and `-r 30` on the output (constant frame rate). |
 | Runs as a background process, auto-starts with the PC | A hidden logon Scheduled Task (`ScreenActivityRecorder`) launched through `launch-hidden.vbs`, so no console window ever appears. |
 | Windows | Uses `gdigrab` (whole virtual desktop, all monitors) and Windows-only APIs. |
 
-## How files are split
+## How recording and files work
 
-Recording runs while you are active and rolls into a new file every
-`segmentSeconds` (default **10 minutes**), each named
-`recordings\screen-YYYYMMDD-HHMMSS.mp4` after the moment that segment started.
-Short idle gaps do **not** end a file - recording only stops once there has been
-no keyboard/mouse input for `idleTimeoutMs` (default **15 minutes**). The next
-input starts a fresh file.
+**Only active time is recorded.** Capture runs while you use the keyboard or
+mouse and **pauses** after `idleTimeoutMs` (default **5 s**) with no input, so
+idle time never lands in a video. Each active burst is captured to a short
+intermediate clip.
+
+Those clips are joined into one output file for as long as you keep coming back:
+
+- The active footage accumulates into `recordings\screen-YYYYMMDD-HHMMSS.mp4`.
+- When it reaches `segmentSeconds` (default **10 minutes**) of footage, that file
+  is written and a new one begins.
+- If you go idle and **return within** `sessionTimeoutMs` (default **15 min**),
+  recording **continues into the same file**.
+- If there is **no input for** `sessionTimeoutMs`, the current file is finished
+  (however short) and the session ends. The next input starts a brand-new file.
 
 ```
-input  ▎ ▎▎  ▎ ▎▎▎        ▎▎ ▎          (gaps under 15 min don't stop recording)
-files  |—10min—|—10min—|—6min—|         ……… 15 min with no input → stop
-       screen-...-090000  ...-091000  ...-092000
+input   ▎▎▎    ▎▎  ▎▎▎▎        ▎▎▎              ⋯ 15 min, no input
+        └─ active ─┘  └─ active ┘              └────────────────► file finished
+capture  on  (idle→pause)  on  (idle→pause)                       (idle excluded)
+file    screen-...-090000  ................    (one file; a new one starts at 10 min)
 ```
 
-Files use fragmented MP4, so a crash or power cut costs at most the few seconds
-of frames still in flight, not the whole file. Note: if Windows locks the screen
-during a long idle stretch, capture cannot continue (the lock screen is not
-recordable); the recorder resumes automatically when you return.
+Clips are MPEG-TS (crash-safe, no finalisation needed) and joined with `-c copy`
+(no re-encode), so assembling a finished file takes a second. The in-progress
+file lives as numbered clips under `recordings\.parts\` until it is written out.
+
+Note: if Windows locks the screen during a long idle stretch, capture cannot
+continue (the lock screen is not recordable); the recorder resumes automatically
+when you return.
 
 ## Install
 
@@ -119,8 +131,9 @@ To run the viewer over plain HTTP instead, set `"viewerHttps": false`.
 |---|---|---|
 | `outputDir` | `recordings` | Where MP4s go. Relative to the app folder, or an absolute path. |
 | `fps` | `30` | Capture and output frame rate. |
-| `segmentSeconds` | `600` | Split length: a new file is started every this many seconds while recording (600 = 10 min). |
-| `idleTimeoutMs` | `900000` | Stop recording after this long with no keyboard/mouse input (900000 = 15 min). Shorter gaps do not split the file. |
+| `segmentSeconds` | `600` | Split length: a file is written after this many seconds of *recorded* (active) footage (600 = 10 min). |
+| `idleTimeoutMs` | `5000` | Pause capture after this long with no input, so idle time is not recorded (5000 = 5s). Lower = idle excluded sooner but choppier; higher = smoother but records more idle. |
+| `sessionTimeoutMs` | `900000` | Finish the current file after this long with no input; returning sooner continues the same file (900000 = 15 min). |
 | `minRecordingMs` | `15000` | Minimum clip length before an idle gap may end it, so short input bursts do not create a spray of tiny clips. |
 | `stopGraceMs` | `30000` | How long to let ffmpeg drain and close a clip before force-killing it. |
 | `pollIntervalMs` | `500` | How often idle time is sampled. |
@@ -129,7 +142,6 @@ To run the viewer over plain HTTP instead, set `"viewerHttps": false`.
 | `encoder` | `libx264` | H.264 encoder. Use `h264_nvenc` / `h264_qsv` / `h264_amf` for GPU encoding. |
 | `preset` | `veryfast` | x264 speed/size trade-off. |
 | `crf` | `28` | Quality. Lower = better and bigger (18–30 is the useful range). |
-| `fragmentedMp4` | `true` | Write crash-safe fragmented MP4. `false` = plain MP4 (`+faststart`), which is unplayable if the recording is cut off mid-file. |
 | `filePrefix` | `screen` | File name prefix. |
 | `minFreeDiskMB` | `2048` | Suspend recording when the drive drops below this, resume when it recovers. |
 | `retentionDays` | `0` | `0` = never delete. Above 0, finished videos older than this many days are removed hourly. |
@@ -142,8 +154,7 @@ To run the viewer over plain HTTP instead, set `"viewerHttps": false`.
 | `ffmpegPath` | `""` | Explicit path to `ffmpeg.exe`. Empty = look in `tools\ffmpeg`, then PATH. |
 | `logLevel` | `info` | `debug` also logs the full ffmpeg command line. |
 
-Restart the app after changing `config.json`. Changing `segmentSeconds` does not
-affect a recording already in progress; it applies to the next one.
+Restart the app after changing `config.json`.
 
 ## Disk usage
 
@@ -170,7 +181,8 @@ to cap how much is kept.
 ```
 src/index.js           main loop: idle state -> start/stop capture, disk, retention
 src/idle-monitor.js    wraps the PowerShell GetLastInputInfo poller
-src/recorder.js        builds and supervises one capture process per burst
+src/recorder.js        captures one active burst to an intermediate clip
+src/accumulator.js     joins clips into a file, splits at segmentSeconds, finalises on idle
 src/ffmpeg-locator.js  finds ffmpeg/ffprobe (config -> tools\ffmpeg -> PATH)
 src/config.js          config.json + defaults
 src/logger.js          rotating file log

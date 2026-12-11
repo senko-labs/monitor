@@ -9,8 +9,9 @@ const DEFAULTS = {
   outputDir: 'recordings',
   fps: 30,
   segmentSeconds: 600,
-  idleTimeoutMs: 900000,
-  minRecordingMs: 15000,
+  idleTimeoutMs: 5000,
+  sessionTimeoutMs: 900000,
+  minRecordingMs: 5000,
   stopGraceMs: 30000,
   pollIntervalMs: 500,
   drawMouse: true,
@@ -18,7 +19,6 @@ const DEFAULTS = {
   encoder: 'libx264',
   preset: 'veryfast',
   crf: 28,
-  fragmentedMp4: true,
   filePrefix: 'screen',
   minFreeDiskMB: 2048,
   retentionDays: 0,
@@ -53,6 +53,10 @@ function load() {
   // recorder flaps on and off between two consecutive polls.
   if (cfg.idleTimeoutMs <= cfg.pollIntervalMs) {
     cfg.idleTimeoutMs = cfg.pollIntervalMs * 4;
+  }
+  // Finishing a file must never trigger before capture has paused.
+  if (cfg.sessionTimeoutMs <= cfg.idleTimeoutMs) {
+    cfg.sessionTimeoutMs = cfg.idleTimeoutMs * 10;
   }
 
   return cfg;
